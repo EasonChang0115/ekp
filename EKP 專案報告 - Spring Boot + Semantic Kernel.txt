@@ -1,0 +1,301 @@
+# EKP 專案報告 - Spring Boot + Semantic Kernel 整合實作
+
+## 專案概述
+
+EKP（Enterprise Knowledge Platform）是一個基於 Spring Boot 和 Microsoft Semantic Kernel Java 版本的企業級知識平台。該專案展示了如何將 Semantic Kernel 與 Spring Boot 框架深度整合，實現了聊天機器人、RAG（檢索增強生成）、以及工具調用等功能。
+
+### 技術棧
+- **框架**: Spring Boot 3.5.4
+- **AI 框架**: Microsoft Semantic Kernel 1.4.4-RC1
+- **Java 版本**: 21
+- **資料庫**: PostgreSQL with pgvector extension
+- **AI 模型**: OpenAI GPT-4o-mini、text-embedding-3-small
+- **文件處理**: Apache Tika
+
+## Semantic Kernel 詳細介紹
+
+### 什麼是 Semantic Kernel？
+
+Semantic Kernel 是由 Microsoft 開發的開源 AI 編程框架，旨在簡化 AI 應用程式的開發。它提供了一個統一的介面來整合不同的 AI 模型和服務，讓開發者能夠輕鬆構建智能應用程式。
+
+### Semantic Kernel 核心概念
+
+#### 1. Kernel（核心）
+Kernel 是 Semantic Kernel 的核心組件，它作為一個協調者，管理所有的 AI 服務和插件。在本專案中：
+
+```java
+@Bean
+public Kernel kernel(ChatCompletionService chat, KernelPlugin toolsPlugin) {
+    return Kernel.builder()
+            .withAIService(ChatCompletionService.class, chat)
+            .withPlugin(toolsPlugin) // 註冊 plugin 很重要！！！
+            .build();
+}
+``` 
+
+#### 2. Plugins（插件）
+插件是擴展 Kernel 功能的模組化組件。本專案實現了 `ToolsPlugin`，包含多個工具函數：
+- `nowInTz`: 獲取指定時區的當前時間
+- `httpGet`: 執行 HTTP GET 請求
+- `getHourInTz`: 獲取指定時區的小時數
+- `chooseByHour`: 根據小時數返回對應的動作建議
+
+#### 3. Functions（函數）
+函數是插件中的具體功能實現，使用 `@DefineKernelFunction` 註解定義：
+
+```java
+@DefineKernelFunction(
+    name = "nowInTz",
+    description = "Get current time in the given IANA timezone",
+    returnType = "java.lang.String",
+    returnDescription = "Time string like 2025-08-15T10:20:30+08:00"
+)
+public String nowInTz(
+    @KernelFunctionParameter(name = "tz", description = "IANA timezone, e.g. Asia/Taipei")
+    String tz) {
+    return java.time.ZonedDateTime.now(java.time.ZoneId.of(tz)).toString();
+}
+```
+
+## 在 Spring Boot 中使用 Semantic Kernel
+
+### 配置整合
+
+#### 1. 依賴管理
+專案使用 Semantic Kernel BOM 來管理版本一致性：
+
+```xml
+<dependencyManagement>
+    <dependencies>
+        <dependency>
+            <groupId>com.microsoft.semantic-kernel</groupId>
+            <artifactId>semantickernel-bom</artifactId>
+            <version>1.4.4-RC1</version>
+            <type>pom</type>
+            <scope>import</scope>
+        </dependency>
+    </dependencies>
+</dependencyManagement>
+```
+
+#### 2. Spring 配置類
+`SkConfig` 類負責創建和配置 Semantic Kernel 的各種服務：
+
+```java
+@Configuration
+public class SkConfig {
+    @Bean
+    public ChatCompletionService chatCompletionService() {
+        // 配置 OpenAI 聊天完成服務
+    }
+    
+    @Bean
+    public TextEmbeddingGenerationService embeddingService() {
+        // 配置文本嵌入服務
+    }
+    
+    @Bean
+    public KernelPlugin toolsKernelPlugin(ToolsPlugin bean) {
+        // 創建插件
+    }
+    
+    @Bean
+    public Kernel kernel(ChatCompletionService chat, KernelPlugin toolsPlugin) {
+        // 創建並配置 Kernel
+    }
+}
+```
+
+### 服務層整合
+
+#### ChatService - 基本聊天服務
+```java
+@Service
+public class ChatService {
+    private final Kernel kernel;
+    private final ChatCompletionService chat;
+    private final ChatHistory history = new ChatHistory();
+    
+    public Mono<String> reply(String userMessage) {
+        history.addUserMessage(userMessage);
+        return chat.getChatMessageContentsAsync(history, kernel, null)
+                .map(this::joinContent)
+                .doOnNext(history::addAssistantMessage);
+    }
+}
+```
+
+#### RagService - 檢索增強生成服務
+實現了完整的 RAG 流程：
+1. 文件上傳與處理
+2. 文本切片
+3. 向量化
+4. 存儲到 pgvector
+5. 語義檢索
+6. 生成回答
+
+## Plugin 與 Planner 概念
+
+### Plugin 系統
+
+#### Plugin 的設計理念
+Semantic Kernel 的 Plugin 系統允許開發者創建可重用的功能模組。每個 Plugin 可以包含多個 Function，這些 Function 可以被 AI 模型自動調用。
+
+#### 本專案的 ToolsPlugin
+```java
+@Component
+public class ToolsPlugin {
+    // 時間相關工具
+    @DefineKernelFunction(name = "nowInTz", ...)
+    public String nowInTz(String tz) { ... }
+    
+    // HTTP 請求工具
+    @DefineKernelFunction(name = "httpGet", ...)
+    public String httpGet(String url) { ... }
+    
+    // 業務邏輯工具
+    @DefineKernelFunction(name = "chooseByHour", ...)
+    public String chooseByHour(Integer hour) { ... }
+}
+```
+
+### Planner 概念
+
+#### 什麼是 Planner？
+Planner 是 Semantic Kernel 中負責自動規劃和執行複雜任務的組件。它能夠：
+1. 分析用戶請求
+2. 確定需要調用哪些 Function
+3. 規劃執行順序
+4. 自動執行並處理結果
+
+#### 自動工具調用（Auto Function Calling）
+在本專案中，通過 `ToolCallBehavior` 實現自動工具調用：
+
+```java
+InvocationContext ctx = new InvocationContext.Builder()
+    .withPromptExecutionSettings(prompt)
+    .withReturnMode(InvocationReturnMode.LAST_MESSAGE_ONLY)
+    .withToolCallBehavior(ToolCallBehavior.allowAllKernelFunctions(true)) // autoInvoke=true
+    .build();
+```
+
+#### 複合工具調用示例
+`MultiToolController` 展示了如何讓 AI 自動執行多步驟操作：
+
+```java
+@GetMapping(value = "/tea-or-work")
+public Answer teaOrWork() {
+    String prompt = """
+        你可以使用以下工具：
+        - tools.getHourInTz(tz): 取得指定時區的小時 (0-23)
+        - tools.chooseByHour(hour): 根據小時數回傳動作字串（zh-TW）
+
+        請嚴格照這個流程：
+        1) 呼叫 tools.getHourInTz，參數 tz 為 Asia/Taipei
+        2) 取得回傳的小時（hour），再呼叫 tools.chooseByHour(hour)
+        3) 最終輸出僅回傳 tools.chooseByHour 的結果，不要加其他文字
+        """;
+    
+    // AI 會自動規劃並執行這兩個步驟
+}
+```
+
+## 專案架構分析
+
+### 控制器層
+1. **ChatController**: 基本聊天功能
+2. **ToolsChatController**: 帶工具調用的聊天
+3. **MultiToolController**: 複合工具調用演示
+4. **FileRagController**: RAG 文件處理
+
+### 服務層
+1. **ChatService**: 聊天邏輯
+2. **RagService**: RAG 實現，包含文檔處理和語義檢索
+
+### 工具層
+1. **TextExtractor**: 使用 Apache Tika 提取文本
+2. **SimpleChunker**: 文本切片
+3. **PgVectorRepository**: pgvector 向量資料庫操作
+
+### 資料庫設計
+使用 PostgreSQL 配合 pgvector 擴展：
+```sql
+CREATE TABLE doc_chunks (
+    id        BIGSERIAL PRIMARY KEY,
+    file_id   TEXT NOT NULL,
+    chunk_id  TEXT NOT NULL,
+    content   TEXT NOT NULL,
+    embedding VECTOR(1536) NOT NULL,
+    UNIQUE(file_id, chunk_id)
+);
+```
+
+## 核心特性
+
+### 1. RAG（檢索增強生成）
+- 支援多種文件格式（PDF、Word、TXT 等）
+- 自動文本切片和向量化
+- 高效的語義檢索
+- 上下文感知的回答生成
+
+### 2. 工具調用系統
+- 自動工具發現和調用
+- 支援複合工具操作
+- 類型安全的參數傳遞
+
+### 3. 向量資料庫整合
+- pgvector 擴展支援
+- 餘弦相似度檢索
+- 批量插入優化
+
+## 最佳實踐
+
+### 1. 配置管理
+- 使用 Spring 的 `@Value` 註解管理配置
+- 環境特定的配置文件
+
+### 2. 錯誤處理
+- 適當的超時設置
+- 優雅的錯誤回復
+
+### 3. 性能優化
+- 批量向量操作
+- 連接池配置
+- 適當的索引策略
+
+## 部署與運行
+
+### 1. 環境準備
+```bash
+# 啟動 PostgreSQL with pgvector
+docker-compose up -d
+
+# 確認資料庫初始化
+# 檢查 init.sql 是否執行成功
+```
+
+### 2. 應用啟動
+```bash
+# 編譯和運行
+./mvnw spring-boot:run
+```
+
+### 3. API 端點
+- `POST /api/chat/reply`: 基本聊天
+- `POST /api/tools/chat`: 工具增強聊天
+- `GET /api/multiTools/tea-or-work`: 複合工具調用演示
+- `POST /api/rag/upload`: 文件上傳
+- `POST /api/rag/ask`: RAG 問答
+
+## 總結
+
+這個專案成功展示了如何將 Microsoft Semantic Kernel 與 Spring Boot 深度整合，實現了一個功能完整的企業級 AI 應用平台。主要亮點包括：
+
+1. **完整的 AI 服務整合**: 聊天、嵌入、工具調用
+2. **模組化的 Plugin 架構**: 易於擴展和維護
+3. **高效的 RAG 實現**: 支援企業文檔知識檢索
+4. **自動化的工具調用**: 讓 AI 能夠自主執行複雜任務
+5. **生產就緒的架構**: 包含錯誤處理、配置管理、資料庫優化
+
+此專案為開發者提供了一個很好的起點，展示了如何在實際專案中運用 Semantic Kernel 的各種功能，特別是 Plugin 系統和自動 Planner 的使用。
+</assistant>
